@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Excel 审批流 Agent</title>
+    <style>
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        margin: 24px;
+        background: #f7f7fb;
+        color: #222;
+      }
+      h1 {
+        margin-bottom: 12px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 16px;
+      }
+      .card {
+        background: #fff;
+        border: 1px solid #e8e8ef;
+        border-radius: 12px;
+        padding: 16px;
+      }
+      input,
+      select,
+      textarea,
+      button {
+        width: 100%;
+        box-sizing: border-box;
+        margin-top: 8px;
+        margin-bottom: 8px;
+        padding: 10px;
+      }
+      button {
+        cursor: pointer;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+      }
+      .row > * {
+        flex: 1;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 12px;
+        background: #fff;
+      }
+      th,
+      td {
+        border: 1px solid #e8e8ef;
+        padding: 8px;
+        text-align: left;
+        font-size: 13px;
+      }
+      .muted {
+        color: #666;
+        font-size: 13px;
+      }
+      pre {
+        background: #10131a;
+        color: #d6e2ff;
+        padding: 12px;
+        border-radius: 8px;
+        overflow: auto;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Excel 审批流 Agent</h1>
+    <p class="muted">A提交(自动建PR) -> B审阅 -> C批准 -> A发布时自动合并并上传</p>
+
+    <div class="grid">
+      <div class="card">
+        <h3>1) 员工A提交 Excel</h3>
+        <input id="aUserId" value="empA001" placeholder="员工A ID" />
+        <input id="fileInput" type="file" accept=".xls,.xlsx,.csv" />
+        <button id="submitBtn">提交文件</button>
+      </div>
+
+      <div class="card">
+        <h3>2) 员工B审核（本页面）</h3>
+        <input id="bUserId" value="empB001" placeholder="员工B ID" />
+        <input id="reviewSubmissionId" placeholder="提交记录ID" />
+        <select id="reviewAction">
+          <option value="approve">approve（通过）</option>
+          <option value="reject">reject（驳回）</option>
+        </select>
+        <textarea id="reviewComment" rows="3" placeholder="审核意见"></textarea>
+        <div class="row">
+          <button id="loadDiffBtn">查看PR Diff</button>
+          <button id="reviewBtn">提交审核</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top: 16px">
+      <h3>3) 员工C批准（本页面）</h3>
+      <input id="cUserId" value="empC001" placeholder="员工C ID" />
+      <input id="approveSubmissionId" placeholder="提交记录ID" />
+      <select id="approveAction">
+        <option value="approve">approve（批准）</option>
+        <option value="reject">reject（驳回到B）</option>
+      </select>
+      <textarea id="approveComment" rows="3" placeholder="批准意见"></textarea>
+      <button id="approveBtn">提交批准</button>
+    </div>
+
+    <div class="card" style="margin-top: 16px">
+      <h3>4) 员工A发布（发布时自动合并 PR）</h3>
+      <div class="row">
+        <input id="publishAUserId" value="empA001" placeholder="员工A ID" />
+        <input id="publishId" placeholder="提交记录ID" />
+      </div>
+      <button id="publishBtn">发布上传</button>
+    </div>
+
+    <div class="card" style="margin-top: 16px">
+      <div class="row">
+        <h3 style="flex: 1">提交记录</h3>
+        <button id="refreshBtn" style="max-width: 160px">刷新列表</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>文件名</th>
+            <th>提交人</th>
+            <th>状态</th>
+            <th>Forgejo PR</th>
+            <th>发布时间</th>
+          </tr>
+        </thead>
+        <tbody id="recordsBody"></tbody>
+      </table>
+    </div>
+
+    <div class="card" style="margin-top: 16px">
+      <h3>接口返回</h3>
+      <pre id="result">等待操作...</pre>
+    </div>
+
+    <div class="card" style="margin-top: 16px">
+      <h3>PR Diff</h3>
+      <pre id="diffResult">等待加载...</pre>
+    </div>
+
+    <script>
+      const result = document.getElementById("result");
+      const diffResult = document.getElementById("diffResult");
+      const recordsBody = document.getElementById("recordsBody");
+      const reviewBtn = document.getElementById("reviewBtn");
+      const loadDiffBtn = document.getElementById("loadDiffBtn");
+      const approveBtn = document.getElementById("approveBtn");
+
+      function show(data) {
+        result.textContent = JSON.stringify(data, null, 2);
+      }
+
+      async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          return await fetch(url, { ...options, signal: controller.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      async function refreshList() {
+        const res = await fetch("/api/submissions");
+        const data = await res.json();
+        const rows = data.submissions || [];
+        recordsBody.innerHTML = rows
+          .map(
+            (r) => `
+              <tr>
+                <td title="${r.id}">${r.id.slice(0, 8)}...</td>
+                <td>${r.fileName || ""}</td>
+                <td>${r.submittedBy || ""}</td>
+                <td>${r.status || ""}</td>
+                <td>${r.forgejo?.prUrl ? `<a href="${r.forgejo.prUrl}" target="_blank">#${r.forgejo.prNumber}</a>` : "-"}</td>
+                <td>${r.publishedAt || "-"}</td>
+              </tr>
+            `
+          )
+          .join("");
+      }
+
+      document.getElementById("submitBtn").addEventListener("click", async () => {
+        try {
+          const file = document.getElementById("fileInput").files[0];
+          if (!file) {
+            show({ error: "请先选择文件" });
+            return;
+          }
+          const form = new FormData();
+          form.append("file", file);
+          const aUserId = document.getElementById("aUserId").value || "empA001";
+          const res = await fetch("/api/submissions", {
+            method: "POST",
+            headers: {
+              "x-user-id": aUserId,
+              "x-user-role": "A",
+            },
+            body: form,
+          });
+          const data = await res.json();
+          show(data);
+          if (data.submission?.id) {
+            document.getElementById("publishId").value = data.submission.id;
+            document.getElementById("reviewSubmissionId").value = data.submission.id;
+            document.getElementById("approveSubmissionId").value = data.submission.id;
+          }
+          refreshList();
+        } catch (err) {
+          show({ error: err.message });
+        }
+      });
+
+      document.getElementById("publishBtn").addEventListener("click", async () => {
+        try {
+          const id = document.getElementById("publishId").value.trim();
+          const aUserId =
+            document.getElementById("publishAUserId").value || "empA001";
+          if (!id) {
+            show({ error: "请填写提交记录ID" });
+            return;
+          }
+          const res = await fetch(`/api/submissions/${id}/publish`, {
+            method: "POST",
+            headers: {
+              "x-user-id": aUserId,
+              "x-user-role": "A",
+            },
+          });
+          const data = await res.json();
+          show(data);
+          refreshList();
+        } catch (err) {
+          show({ error: err.message });
+        }
+      });
+
+      document.getElementById("loadDiffBtn").addEventListener("click", async () => {
+        try {
+          const id = document.getElementById("reviewSubmissionId").value.trim();
+          const bUserId = document.getElementById("bUserId").value || "empB001";
+          if (!id) {
+            show({ error: "请填写提交记录ID" });
+            return;
+          }
+          loadDiffBtn.disabled = true;
+          loadDiffBtn.textContent = "加载中...";
+          const res = await fetchWithTimeout(`/api/submissions/${id}/diff`, {
+            headers: {
+              "x-user-id": bUserId,
+              "x-user-role": "B",
+            },
+          });
+          const data = await res.json();
+          show(data);
+          diffResult.textContent = data.diff || JSON.stringify(data, null, 2);
+        } catch (err) {
+          if (err.name === "AbortError") {
+            show({ error: "查看Diff超时，请稍后重试" });
+          } else {
+            show({ error: err.message });
+          }
+        } finally {
+          loadDiffBtn.disabled = false;
+          loadDiffBtn.textContent = "查看PR Diff";
+        }
+      });
+
+      document.getElementById("reviewBtn").addEventListener("click", async () => {
+        try {
+          const id = document.getElementById("reviewSubmissionId").value.trim();
+          const action = document.getElementById("reviewAction").value;
+          const comment = document.getElementById("reviewComment").value;
+          const bUserId = document.getElementById("bUserId").value || "empB001";
+          if (!id) {
+            show({ error: "请填写提交记录ID" });
+            return;
+          }
+          reviewBtn.disabled = true;
+          reviewBtn.textContent = "提交中...";
+          const res = await fetchWithTimeout(`/api/submissions/${id}/review`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-user-id": bUserId,
+              "x-user-role": "B",
+            },
+            body: JSON.stringify({ action, comment }),
+          });
+          const data = await res.json();
+          show(data);
+          refreshList();
+        } catch (err) {
+          if (err.name === "AbortError") {
+            show({ error: "提交审核超时，请检查 Forgejo 是否可访问后重试" });
+          } else {
+            show({ error: err.message });
+          }
+        } finally {
+          reviewBtn.disabled = false;
+          reviewBtn.textContent = "提交审核";
+        }
+      });
+
+      document.getElementById("approveBtn").addEventListener("click", async () => {
+        try {
+          const id = document.getElementById("approveSubmissionId").value.trim();
+          const action = document.getElementById("approveAction").value;
+          const comment = document.getElementById("approveComment").value;
+          const cUserId = document.getElementById("cUserId").value || "empC001";
+          if (!id) {
+            show({ error: "请填写提交记录ID" });
+            return;
+          }
+          approveBtn.disabled = true;
+          approveBtn.textContent = "提交中...";
+          const res = await fetchWithTimeout(`/api/submissions/${id}/approve`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-user-id": cUserId,
+              "x-user-role": "C",
+            },
+            body: JSON.stringify({ action, comment }),
+          });
+          const data = await res.json();
+          show(data);
+          refreshList();
+        } catch (err) {
+          if (err.name === "AbortError") {
+            show({ error: "提交批准超时，请稍后重试" });
+          } else {
+            show({ error: err.message });
+          }
+        } finally {
+          approveBtn.disabled = false;
+          approveBtn.textContent = "提交批准";
+        }
+      });
+
+      document.getElementById("refreshBtn").addEventListener("click", refreshList);
+      refreshList();
+    </script>
+  </body>
+  </html>
